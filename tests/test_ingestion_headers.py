@@ -1,16 +1,13 @@
-import os
-
-os.environ.setdefault("GROQ_API_KEY", "test-key-not-used")
-
 from langchain_core.documents import Document
 
 from src.ingestion import chunk_documents, compute_chunk_id
 
 
-def test_chunk_documents_adds_seq_index_and_header():
+def test_chunk_documents_adds_seq_index_and_one_based_header():
     pages = [
         Document(
-            page_content="Alpha paragraph about diabetes treatment options and insulin therapy. " * 20,
+            page_content="Alpha paragraph about diabetes treatment options and insulin therapy. "
+            * 20,
             metadata={"source": "paper.pdf", "page": 0},
         ),
         Document(
@@ -22,14 +19,20 @@ def test_chunk_documents_adds_seq_index_and_header():
     assert chunks
     assert all("seq_index" in c.metadata for c in chunks)
     assert chunks[0].metadata["seq_index"] == 0
+    assert chunks[0].metadata["page_number"] == 1
     assert chunks[-1].metadata["seq_index"] == len(chunks) - 1
-    assert chunks[0].page_content.startswith("[Document: paper.pdf | Page:")
+    assert chunks[0].page_content.startswith("[Document: paper.pdf | Page: 1]")
 
 
-def test_compute_chunk_id_is_stable_for_same_content():
-    doc = Document(
+def test_compute_chunk_id_is_stable_and_unique_for_repeated_text():
+    doc_a = Document(
         page_content="hello",
-        metadata={"source": "a.pdf", "page": 2},
+        metadata={"source": "a.pdf", "page": 2, "seq_index": 0},
     )
-    assert compute_chunk_id(doc) == compute_chunk_id(doc)
-    assert compute_chunk_id(doc).startswith("a.pdf:2:")
+    doc_b = Document(
+        page_content="hello",
+        metadata={"source": "a.pdf", "page": 2, "seq_index": 1},
+    )
+    assert compute_chunk_id(doc_a) == compute_chunk_id(doc_a)
+    assert compute_chunk_id(doc_a).startswith("a.pdf:3:")
+    assert compute_chunk_id(doc_a) != compute_chunk_id(doc_b)
