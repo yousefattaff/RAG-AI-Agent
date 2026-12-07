@@ -1,64 +1,74 @@
-# src/ingestion.py
-import sys
+"""PDF loading, chunking, idempotent Chroma indexing, and collection metadata."""
+
+from __future__ import annotations
+
 import hashlib
 import logging
+import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+
 import chromadb
-import torch
+from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFLoader
+from langchain_core.documents import Document
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Chroma
 
-from config import settings, VECTORSTORE_DIR
-from src.rag_utils import add_contextual_header
+from config import VECTORSTORE_DIR, settings
+from src.rag_utils import add_contextual_header, display_page
 
-
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 logger = logging.getLogger(__name__)
 
+_INVALID_COLLECTION_CHARS = re.compile(r"[^a-z0-9._-]+")
+_MULTI_UNDERSCORE = re.compile(r"_+")
+_MULTI_DOT = re.compile(r"\.{2,}")
 
 
+@dataclass(frozen=True)
+class IngestReport:
+    """Summary of a single PDF ingestion run."""
+
+    filename: str
+    pages_loaded: int
+    pages_skipped: int
+    chunks: int
 
 
+@lru_cache(maxsize=1)
+def get_embeddings() -> HuggingFaceEmbeddings:
+    """Return the cached local HuggingFace embedding model."""
+    import torch
 
-def _embeddings_for(model_name: str, device: str) -> HuggingFaceEmbeddings:
-    """Instantiates an embedding model for the given name/device (cached)."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     return HuggingFaceEmbeddings(
-        model_name=model_name,
+        model_name=settings.embedding_model,
         model_kwargs={"device": device},
         encode_kwargs={"normalize_embeddings": True},
     )
 
 
-@lru_cache(maxsize=4)
-def get_embeddings() -> HuggingFaceEmbeddings:
-    """
-    Returns the local HuggingFace embedding model.
-    First call downloads ~80MB model. Subsequent calls use cache.
+def slugify_collection_name(display_name: str) -> str:
+    """Convert any human-friendly expert name into a valid Chroma collection name."""
+    slug = display_name.strip().lower()
+    slug = _INVALID_COLLECTION_CHARS.sub("_", slug)
+    slug = _MULTI_UNDERSCORE.sub("_", slug)
+    slug = _MULTI_DOT.sub(".", slug)
+    slug = slug.strip("._-")
 
-    The result is cached so ingestion, retrieval, and reopening a collection
-    all share one model instance instead of reloading it on every call.
-    """
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    return _embeddings_for(settings.embedding_model, device)
+    if len(slug) < 3:
+        slug = f"expert_{slug}" if slug else "expert_kb"
+
+    slug = slug[:63].strip("._-")
+    if len(slug) < 3:
+        slug = f"expert_{slug}".strip("._-") or "expert_kb"
+    return slug
 
 
-def load_pdf(pdf_path: Path) -> list:
-    """
-    Loads a PDF and returns a list of Document objects, one per page.
-
-    Each Document has:
-        .page_content  → the text on that page
-        .metadata      → {"source": "paper.pdf", "page": 3}
-
-    Pages with no extractable text (e.g. scanned/image-only pages) are
-    dropped so empty chunks never reach the vectorstore.
-    """
-    logger.info(f"Loading PDF: {pdf_path.name}")
+def _load_pdf_with_stats(pdf_path: Path) -> tuple[list[Document], int]:
+    """Load non-empty pages from a PDF and return `(usable_pages, skipped_count)`."""
+    logger.info("Loading PDF: %s", pdf_path.name)
     loader = PyPDFLoader(str(pdf_path))
     documents = loader.load()
 
@@ -66,177 +76,164 @@ def load_pdf(pdf_path: Path) -> list:
     skipped = len(documents) - len(usable)
     if skipped:
         logger.warning(
-            f"Skipped {skipped} of {len(documents)} pages without text in "
-            f"{pdf_path.name} (likely scanned/image-only content)"
+            "Skipped %d of %d empty pages in %s (likely scanned/image-only)",
+            skipped,
+            len(documents),
+            pdf_path.name,
         )
     if not usable:
-        logger.error(f"No extractable text in {pdf_path.name} — not ingesting it")
-        return []
+        logger.error("No extractable text in %s; skipping ingestion", pdf_path.name)
+        return [], skipped
 
-    logger.info(f"Loaded {len(usable)} pages from {pdf_path.name}")
+    logger.info("Loaded %d pages from %s", len(usable), pdf_path.name)
+    return usable, skipped
+
+
+def load_pdf(pdf_path: Path) -> list[Document]:
+    """Load extractable text pages from a PDF."""
+    usable, _ = _load_pdf_with_stats(pdf_path)
     return usable
 
 
-def chunk_documents(documents: list) -> list:
-    """
-    Splits Document pages into smaller overlapping chunks.
-    Returns a larger list of smaller Document objects.
-    """
+def chunk_documents(documents: list[Document]) -> list[Document]:
+    """Split pages into overlapping chunks with 1-based page metadata and headers."""
+    if not documents:
+        return []
+
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=settings.chunk_size,       # 1000 from config
-        chunk_overlap=settings.chunk_overlap, # 200 from config
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
         length_function=len,
-        # The separators to try, in order of preference:
-        # 1. "\n\n" — paragraph break (best split point)
-        # 2. "\n"   — line break
-        # 3. " "    — word boundary
-        # 4. ""     — character (last resort, never ideal)
         separators=["\n\n", "\n", " ", ""],
     )
-    # .split_documents() takes a list of Documents and returns
-    # a longer list of smaller Documents
-    # Crucially: metadata is PRESERVED and COPIED to every chunk
-    # So chunk 7 from page 3 still knows it came from page 3
     chunks = splitter.split_documents(documents)
 
-    # Tag each chunk with its position within its page so later quality
-    # upgrades (metadata-aware retrieval, finer citations) have data to use.
-    per_page: dict = {}
+    per_page: dict[tuple[object, object], int] = {}
     for seq_index, chunk in enumerate(chunks):
-        key = (chunk.metadata.get("source"), chunk.metadata.get("page"))
+        source = str(chunk.metadata.get("source", "unknown"))
+        page = chunk.metadata.get("page")
+        page_str = display_page(chunk.metadata)
+        if page_str.isdigit():
+            chunk.metadata["page_number"] = int(page_str)
+
+        key = (source, page)
         per_page[key] = per_page.get(key, -1) + 1
+        chunk.metadata["source"] = source
         chunk.metadata["chunk_index"] = per_page[key]
         chunk.metadata["seq_index"] = seq_index
-        filename = Path(str(chunk.metadata.get("source", "unknown"))).name
-        chunk.metadata["filename"] = filename
+        chunk.metadata["filename"] = Path(source).name
+
         headed = add_contextual_header(chunk)
         chunk.page_content = headed.page_content
 
-    logger.info(f"Split into {len(chunks)} chunks")
+    logger.info("Split documents into %d chunks", len(chunks))
     return chunks
 
 
-def compute_chunk_id(doc) -> str:
-    """
-    Deterministic ID for a chunk, derived from its content and position.
-
-    Re-ingesting the same PDF produces the same IDs, so storage can upsert
-    (delete old IDs, add new) instead of appending duplicate chunks.
-    """
-    source = doc.metadata.get("source", "unknown")
+def compute_chunk_id(doc: Document) -> str:
+    """Build a deterministic, collision-resistant ID for a chunk."""
+    source = str(doc.metadata.get("source", "unknown"))
     page = doc.metadata.get("page", "?")
-    content = " ".join(doc.page_content.split()).encode("utf-8")
-    digest = hashlib.sha256(f"{source}|{page}|".encode("utf-8") + content).hexdigest()
-    return f"{Path(source).name}:{page}:{digest[:16]}"
+    seq_index = doc.metadata.get("seq_index", "?")
+    page_label = display_page(doc.metadata)
+    normalized = " ".join(doc.page_content.split())
+    payload = f"{source}|{page}|{seq_index}|{normalized}".encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    return f"{Path(source).name}:{page_label}:{digest[:16]}"
 
 
-def embed_and_store(chunks: list, collection_name: str = "medmind") -> Chroma:
-    """
-    Takes chunks, embeds them, and stores them in ChromaDB.
-    Returns the Chroma vectorstore object for querying.
-    collection_name lets you have multiple separate knowledge bases
-    in the same ChromaDB — e.g. "cardiology", "oncology", "neurology"
+def index_documents(chunks: list[Document], collection_name: str = "medmind") -> int:
+    """Replace stale chunks for the same source files and add new chunks to Chroma."""
+    if not chunks:
+        return 0
 
-    Chunks are stored with deterministic IDs (see compute_chunk_id) and
-    pre-existing IDs are removed first, so ingesting the same PDF twice
-    updates its chunks instead of duplicating them.
-    """
-    logger.info(f"Embedding {len(chunks)} chunks into collection '{collection_name}'")
+    logger.info("Indexing %d chunks into collection '%s'", len(chunks), collection_name)
     embeddings = get_embeddings()
-
-    ids = [compute_chunk_id(chunk) for chunk in chunks]
     vectorstore = Chroma(
         collection_name=collection_name,
         embedding_function=embeddings,
-        # str() because Chroma expects a string, not a Path object
         persist_directory=str(VECTORSTORE_DIR),
     )
 
-    # Upsert semantics: chroma's add() errors on duplicate IDs, so drop any
-    # IDs already stored before adding. Deleting IDs that don't exist is a no-op.
-    if ids:
-        vectorstore.delete(ids=ids)
+    sources = {str(chunk.metadata.get("source", "")) for chunk in chunks}
+    for source in sources:
+        if not source:
+            continue
+        existing = vectorstore.get(where={"source": source}, include=[])
+        existing_ids = existing.get("ids") or []
+        if existing_ids:
+            vectorstore.delete(ids=existing_ids)
+
+    ids = [compute_chunk_id(chunk) for chunk in chunks]
     vectorstore.add_documents(documents=chunks, ids=ids)
-
     load_vectorstore.cache_clear()
-    try:
-        from src.rag_pipeline import clear_retrieval_caches
-        clear_retrieval_caches()
-    except Exception:
-        pass
 
-    logger.info(f"Stored {len(chunks)} chunks in ChromaDB at {VECTORSTORE_DIR}")
-    return vectorstore
+    logger.info("Stored %d chunks in ChromaDB at %s", len(chunks), VECTORSTORE_DIR)
+    return len(chunks)
 
 
-# ─── Master function: do everything ──────────────────────────────────────────
-def ingest_pdf(pdf_path: Path, collection_name: str = "medmind") -> Chroma:
-    """
-    Full pipeline: PDF path → chunked → embedded → stored in ChromaDB.
-    This is the only function the rest of the project needs to call.
-    Usage:
-        from src.ingestion import ingest_pdf
-        vectorstore = ingest_pdf(Path("data/papers/study.pdf"))
-    """
-    documents = load_pdf(pdf_path)
-    chunks = chunk_documents(documents)
-    vectorstore = embed_and_store(chunks, collection_name)
-    return vectorstore
+def ingest_pdf(pdf_path: Path, collection_name: str = "medmind") -> IngestReport:
+    """Run the full PDF ingestion pipeline and return a structured report."""
+    pages, skipped = _load_pdf_with_stats(pdf_path)
+    chunks = chunk_documents(pages)
+    indexed = index_documents(chunks, collection_name)
+    return IngestReport(
+        filename=pdf_path.name,
+        pages_loaded=len(pages),
+        pages_skipped=skipped,
+        chunks=indexed,
+    )
 
 
-# ─── Load existing vectorstore (without re-ingesting) ─────────────────────────
 @lru_cache(maxsize=16)
 def load_vectorstore(collection_name: str = "medmind") -> Chroma:
-    """
-    Loads an already-existing ChromaDB collection from disk.
-    Use this after the first ingest — no need to re-embed every time you run.
-
-    The result is cached per collection so retrieval reuses the same
-    vectorstore instead of reopening it on every question.
-    The cache is cleared in delete_collection() so a deleted collection
-    is never served stale from here.
-
-    The flow in your app will be:
-        First run  → ingest_pdf()        (slow, embeds everything)
-        Every run after → load_vectorstore()  (fast, just loads from disk)
-    """
-    embeddings = get_embeddings()
-
+    """Load an existing Chroma collection from disk (cached)."""
     return Chroma(
         collection_name=collection_name,
-        embedding_function=embeddings,
+        embedding_function=get_embeddings(),
         persist_directory=str(VECTORSTORE_DIR),
     )
-# ─── Collection management ────────────────────────────────────────────────────
+
+
+def set_collection_info(name: str, display_name: str, domain: str) -> None:
+    """Persist display name, domain, and schema version on a Chroma collection."""
+    try:
+        client = chromadb.PersistentClient(path=str(VECTORSTORE_DIR))
+        collection = client.get_collection(name)
+        existing = collection.metadata or {}
+        merged = {k: v for k, v in existing.items() if not str(k).startswith("hnsw:")}
+        merged.update(
+            {
+                "display_name": display_name,
+                "domain": domain,
+                "schema_version": settings.ingestion_schema_version,
+            }
+        )
+        collection.modify(metadata=merged)
+    except Exception as exc:
+        logger.warning("Could not persist metadata for collection '%s': %s", name, exc)
+
+
+def get_collection_info(name: str) -> dict:
+    """Fetch stored metadata for a Chroma collection, or `{}` if unavailable."""
+    try:
+        client = chromadb.PersistentClient(path=str(VECTORSTORE_DIR))
+        collection = client.get_collection(name)
+        return dict(collection.metadata or {})
+    except Exception as exc:
+        logger.debug("Could not read metadata for collection '%s': %s", name, exc)
+        return {}
+
+
 def list_collections() -> list[str]:
-    """
-    Returns a list of all existing collections in ChromaDB.
-    The UI uses this to show the user their existing knowledge bases.
-    """
-
-    # Connect directly to the ChromaDB client on disk
+    """Return all collection names in the local Chroma vectorstore."""
     client = chromadb.PersistentClient(path=str(VECTORSTORE_DIR))
-
-    # Each collection is a separate knowledge base
-    # .name gives us just the string name
     return [col.name for col in client.list_collections()]
 
 
 def delete_collection(collection_name: str) -> None:
-    """
-    Deletes a collection and all its embeddings from ChromaDB.
-    The UI uses this to let users reset and re-upload.
-    """
-
+    """Delete a Chroma collection and clear cached vectorstore handles."""
     client = chromadb.PersistentClient(path=str(VECTORSTORE_DIR))
     client.delete_collection(collection_name)
-
-    # The cached vectorstore points at the now-deleted collection.
     load_vectorstore.cache_clear()
-    try:
-        from src.rag_pipeline import clear_retrieval_caches
-        clear_retrieval_caches()
-    except Exception:
-        pass
-    logger.info(f"Deleted collection: {collection_name}")
-
+    logger.info("Deleted collection: %s", collection_name)
