@@ -1,0 +1,3 @@
+{"question": "[TEMPLATE] Replace with a question answered on page 1 of your PDF", "expected_filename": "example.pdf", "expected_page": 1}
+{"question": "[TEMPLATE] Replace with a dosage or numeric fact question from your PDF", "expected_filename": "example.pdf", "expected_page": 2}
+{"question": "[TEMPLATE] Replace with a follow-up or multi-part question from your PDF", "expected_filename": "example.pdf", "expected_page": 4}
