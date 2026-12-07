@@ -56,3 +56,6 @@ data/**/*.mp3
 
 # Torch / HF cache (sometimes created under project when misconfigured)
 .cache/
+
+# Nested reference clone
+rag_techniques/
