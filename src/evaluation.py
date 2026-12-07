@@ -37,7 +37,12 @@ class ModeResult:
 
 
 def _item_matches(item: object, expected: object) -> bool:
-    if isinstance(item, tuple) and isinstance(expected, tuple) and len(item) == 2 and len(expected) == 2:
+    if (
+        isinstance(item, tuple)
+        and isinstance(expected, tuple)
+        and len(item) == 2
+        and len(expected) == 2
+    ):
         item_file, item_pages = item
         exp_file, exp_page = expected
         if str(item_file) != str(exp_file):
@@ -106,7 +111,9 @@ def load_eval_cases(dataset_path: Path) -> list[EvalCase]:
     return cases
 
 
-def _run_case(mode: str, collection_name: str, question: str, k: int) -> tuple[list[Document], bool]:
+def _run_case(
+    mode: str, collection_name: str, question: str, k: int
+) -> tuple[list[Document], bool]:
     if mode == "baseline":
         store = load_vectorstore(collection_name)
         docs = store.similarity_search(question, k=k)

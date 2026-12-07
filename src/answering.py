@@ -25,7 +25,8 @@ def build_prompt() -> ChatPromptTemplate:
                 "system",
                 "You are an expert AI assistant specializing in {domain}.\n\n"
                 "Answer ONLY using the retrieved document context below.\n"
-                f'If the context does not contain enough information, respond verbatim with:\n"{NOT_FOUND}"\n\n'
+                "If the context does not contain enough information, "
+                f'respond verbatim with:\n"{NOT_FOUND}"\n\n'
                 "Rules:\n"
                 "- Never rely on outside or training knowledge.\n"
                 "- Cite supporting sources inline as (filename, p. X).\n"

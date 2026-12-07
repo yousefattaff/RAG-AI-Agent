@@ -163,7 +163,9 @@ def expand_with_neighbors(
                 parts.append(body)
 
         merged = hit.model_copy()
-        merged.page_content = "\n\n".join(parts) if parts else strip_contextual_header(hit.page_content)
+        merged.page_content = (
+            "\n\n".join(parts) if parts else strip_contextual_header(hit.page_content)
+        )
         merged.metadata = {
             **hit.metadata,
             "page_label": _format_page_range(window_docs),

@@ -245,7 +245,9 @@ def rerank_cross_encoder(
         model = load_cross_encoder()
         pairs = [[query, doc.page_content[:4000]] for doc in docs]
         scores = model.predict(pairs)
-        ranked = sorted(zip(docs, scores, strict=False), key=lambda item: float(item[1]), reverse=True)
+        ranked = sorted(
+            zip(docs, scores, strict=False), key=lambda item: float(item[1]), reverse=True
+        )
         out: list[Document] = []
         for doc, score in ranked[:top_n]:
             copy = doc.model_copy()
